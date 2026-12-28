@@ -37,8 +37,8 @@
   let diagAt=0, diagT=null;
   const db={doc:ref,collection:c=>({doc:id=>{ const r=ref(c+"/"+id); if(id!=="diag") return r; return Object.assign({},r,{set:d=>{ clearTimeout(diagT); diagT=setTimeout(()=>{ diagAt=Date.now(); call("set",{path:c+"/diag",data:d}).catch(()=>{}); },Math.max(3000,60000-(Date.now()-diagAt))); return Promise.resolve(); }}); },
     get:async()=>{ let a=recs; recs=null; if(!a){ const j=await sure("list",{}); if(j.e) throw fail("unavailable",j.e); a=j.recs||[]; } return {docs:a.map(x=>({data:()=>clone(x)}))}; }})};
-  async function sample(prompt,o){ o=o||{}; const p=typeof prompt==="string"?prompt:JSON.stringify(prompt), kind=p.includes("STEP 1 — judge")?"turn":p.includes("ONE daily English-conversation lesson")?"lesson":p.startsWith("Prepare today's live")?"talk":"small";
-    let j; for(let i=0;;i++){ try{ j=await call("ai",{p,kind},o.signal,kind==="lesson"?165000:kind==="turn"?40000:70000); break; }catch(e){ if(i||(o.signal&&o.signal.aborted)||e.code==="timeout") throw e; await nap(500); } }
+  async function sample(prompt,o){ o=o||{}; const p=typeof prompt==="string"?prompt:JSON.stringify(prompt), kind=p.includes("STEP 1 — judge")?"fast":p.includes("ONE daily English-conversation lesson")?"lesson":p.startsWith("Prepare today's live")?"talk":"small";
+    let j; for(let i=0;;i++){ try{ j=await call("ai",{p,kind},o.signal,kind==="lesson"?165000:kind==="fast"?40000:70000); break; }catch(e){ if(i||(o.signal&&o.signal.aborted)||e.code==="timeout") throw e; await nap(500); } }
     if(j.e){ W.lastErr=j.e; throw fail(j.e==="limit"?"rate_limited":(j.e==="key"||j.e==="nokey")?"not_granted":"unavailable",j.e); } if(o.onText) try{ o.onText({text:j.text,delta:j.text}); }catch(e){} return {text:j.text}; }
   const downloads={save:async({filename,data})=>{ const u=URL.createObjectURL(new Blob([data],{type:"application/json"})), a=document.createElement("a"); a.href=u; a.download=filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(u),60000); }};
   W.usage=()=>sure("usage",{}); W.boot=boot;
@@ -2738,6 +2738,7 @@ function closeParent(){ clearInterval(parentT); if(view==="parent"){ view="home"
 function openParent(){ view="parent"; render(); lastAct=Date.now(); clearInterval(parentT); parentT=setInterval(()=>{ if(view!=="parent") clearInterval(parentT); else if(Date.now()-lastAct>300000&&Date.now()>parentBusy) closeParent(); },5000); }
 document.addEventListener("visibilitychange",()=>{ if(document.hidden&&view==="parent"&&Date.now()>parentBusy) closeParent(); });
 function openParentGate(){
+  if(!state.pin&&WEB){ app.innerHTML=`<div class="card"><div class="row spread"><button class="iconbtn" id="back">← 뒤로</button><span class="stage-tag">부모님 화면</span></div><h2 style="margin:10px 0 4px;font-size:1.25rem">부모님 PIN을 먼저 정해 주세요</h2><p class="note">부모님 구글 시트 '민아 영어회화 기록'의 메뉴 <b>영어회화 ▸ 4. 부모님 PIN 정하기</b>에서 정할 수 있어요.</p><button class="btn block" type="button" style="margin-top:12px" onclick="location.reload()">정했어요, 다시 열기</button></div>`; document.getElementById("back").onclick=()=>{view="home";render();}; return; }
   if(!state.pin){
     app.innerHTML=`<div class="card"><div class="row spread"><button class="iconbtn" id="back">← 뒤로</button><span class="stage-tag">부모님 설정</span></div>
       <h2 style="margin:10px 0 4px">부모님 PIN 만들기</h2><p class="note">부모님만 보는 화면을 잠그는 숫자 4자리예요.</p>
