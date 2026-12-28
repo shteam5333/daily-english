@@ -9,6 +9,7 @@ var CFG = {
   BACKUP_MODEL: 'claude-haiku-5-5',    // 위 모델이 답하지 못할 때
   PRICE: { 'claude-sonnet-5-6': [2, 10], 'claude-haiku-5-5': [0.1, 0.5], 'claude-opus-5-6': [4, 20] },   // 100만 토큰당 달러 (입력, 출력)
   DAY_USD: 1.5, MONTH_USD: 15,         // 기본 한도. 메뉴에서 바꿀 수 있음
+  MAIL_FROM: '2026-12-27T07:46:30Z',   // 예전 방식으로 마지막 메일을 보낸 때. 새 메일은 그 뒤부터 다룸
   SHEET: '저장소', LOG: '수업 기록', CELL: 40000, COLS: 10, UID: 'mina'
 };
 var STATE = 'data/users/' + CFG.UID + '/state', RECS = 'data/users/' + CFG.UID + '/lists/lessons/';
@@ -153,7 +154,7 @@ function mail_(subject, html) { var to = props_().getProperty('MAILS'); if (!to)
 function esc_(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function kst_(d) { return new Date(d.getTime() + 9 * 3600 * 1000).toISOString().replace('Z', '+09:00'); }
 function weeklyMail() {
-  var p = props_(), last = +p.getProperty('MAILED_AT') || 0, now = Date.now(); if (now - last < 20 * 3600 * 1000) return;      // 같은 날 두 번 보내지 않음
-  var st = read_(STATE); if (!st) return; var R = report_(listRecs_(), st.data, last || null, now); if (mail_(R.subject, R.html)) p.setProperty('MAILED_AT', String(now));
+  var p = props_(), last = +p.getProperty('MAILED_AT') || Date.parse(CFG.MAIL_FROM), now = Date.now(); if (now - last < 20 * 3600 * 1000) return;      // 같은 날 두 번 보내지 않음
+  var st = read_(STATE); if (!st) return; var R = report_(listRecs_(), st.data, last, now); if (mail_(R.subject, R.html)) p.setProperty('MAILED_AT', String(now));
 }
 function sendWeeklyNow() { var st = read_(STATE); if (!st) { say_('아직 기록이 없습니다.'); return; } var R = report_(listRecs_(), st.data, null, Date.now(), true); say_(mail_(R.subject, R.html) ? '보냈습니다: ' + props_().getProperty('MAILS') : '메일 주소를 먼저 넣어 주세요 (메뉴 3번).'); }
