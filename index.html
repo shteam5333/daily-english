@@ -42,6 +42,9 @@
     if(j.e){ W.lastErr=j.e; throw fail(j.e==="limit"?"rate_limited":(j.e==="key"||j.e==="nokey")?"not_granted":"unavailable",j.e); } if(o.onText) try{ o.onText({text:j.text,delta:j.text}); }catch(e){} return {text:j.text}; }
   const downloads={save:async({filename,data})=>{ const u=URL.createObjectURL(new Blob([data],{type:"application/json"})), a=document.createElement("a"); a.href=u; a.download=filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(u),60000); }};
   W.usage=()=>sure("usage",{}); W.boot=boot;
+  /* 새 판이 올라오면 수업 중이 아닐 때 스스로 새로 고침 (홈 화면에 켜 둔 채여도 고친 판이 열리게) */
+  const VER="v16.1"; async function fresh(){ try{ if(typeof session!=="undefined"&&session) return; const v=(await (await fetch("version.txt?"+Date.now(),{cache:"no-store"})).text()).trim(); if(/^[\w.-]{3,40}$/.test(v)&&v!==VER&&sessionStorage.getItem("mina_ver")!==v&&!(typeof session!=="undefined"&&session)){ sessionStorage.setItem("mina_ver",v); location.reload(); } }catch(e){} }
+  W.ver=VER; setTimeout(fresh,4000); document.addEventListener("visibilitychange",()=>{ if(!document.hidden) setTimeout(fresh,300); });
   window.claude={use:async n=>{ if(n==="downloads") return downloads; if(n!=="sample"&&n!=="db"&&n!=="user") return null; const j=await boot(); if(!key||W.status==="badkey") return null; if(n==="user") return {id:async()=>info.uid,isOwner:async()=>true}; if(n==="db") return db; return j&&!j.ai?null:sample; }};
 })();
 </script>
@@ -150,6 +153,8 @@ label.fld{display:block;font-weight:700;margin:12px 0 6px;font-size:.9rem}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .earbar .iconbtn{background:rgba(0,0,0,.25)}}
 .earbar .lock{opacity:.6}
 .cap{margin-top:10px}.cap .en{color:var(--sky-ink);font-size:1.15rem;line-height:1.45}.cap .ko{margin-top:4px}
+.dicthint{grid-column:1/-1;font-size:.95rem;font-weight:700;color:var(--muted,inherit);margin-top:8px}.dicthint.ask{color:var(--accent)}
+.inputrow .dicthint{margin-top:0}
 .micbig{font-size:1.05rem;padding:14px 18px}
 .kbd{display:flex;gap:8px;margin-top:10px}.kbd input{flex:1}
 body.lesson{overflow:hidden;height:100%;overscroll-behavior:none}
@@ -438,7 +443,7 @@ const TUTOR="Emma";
 const LESSON_V=6;
 const WEB=(typeof window!=="undefined"&&window.MINA_WEB)||null;
 const APP_URL=WEB?WEB.link():"https://claude.ai/artifact/KCTf6ZtyAsucmhAcRB2sz2";
-const IS_ANDROID=/Android/i.test(navigator.userAgent||"");
+const IS_ANDROID=/Android|SamsungBrowser/i.test(navigator.userAgent||"")||(/Linux/.test(navigator.userAgent||"")&&!/CrOS/.test(navigator.userAgent||"")&&(navigator.maxTouchPoints||0)>1)||!!(navigator.userAgentData&&navigator.userAgentData.platform==="Android");
 const BROWSER=IS_ANDROID?"크롬(Chrome)":"사파리(Safari)";
 const BROWSER_OBJ=IS_ANDROID?"크롬(Chrome)을":"사파리(Safari)를";
 const OPEN_URL=IS_ANDROID?"intent://claude.ai/artifact/KCTf6ZtyAsucmhAcRB2sz2#Intent;scheme=https;package=com.android.chrome;end":"x-safari-https://claude.ai/artifact/KCTf6ZtyAsucmhAcRB2sz2";
@@ -944,11 +949,13 @@ function speakNative(lines,rate,again){
   if(nsBusy()) cancelNative();
   const gap=160-(Date.now()-lastCancel); return gap>0?new Promise(r=>setTimeout(r,gap)).then(run):run();      // 멈춘 직후에 바로 말하면 사파리가 다음 말을 삼킴
 }
-function listeningNow(){ return !!((DICT&&dictListening)||VB||VS); }
+function listeningNow(){ return !!((DICT&&dictListening)||TURN||VB||VS); }
 async function speak(x,opts){
   opts=opts||{};
   if(!x) return;
-  if((DICT&&dictListening)||REC) return;          // 민아가 말하는 중이면 소리를 내지 않음 (마이크를 끊지 않음)
+  if(REC) return;
+  if(TURN){ if(opts.auto||TURN.route.continuous||TURN.closing) return; await restTurn(true); }          // 말하는 중: 저절로 나는 소리는 내지 않고, 직접 누른 소리는 마이크를 잠깐 쉬고 들려줌
+  else if(DICT&&dictListening) return;
   if(opts.auto&&(listeningNow()||SND.muted)) return;           // 자동 재생은 말하기 창이 열려 있거나 소리를 직접 껐을 때 건너뜀
   const lines=(Array.isArray(x)?x:[{text:String(x),role:opts.role}]).filter(l=>l&&l.text).map(l=>({text:String(l.text),role:l.role||legacyRole(l.voice)||"tutor",id:l.id}));
   if(!lines.length) return;
@@ -992,25 +999,81 @@ if(window.visualViewport){ window.visualViewport.addEventListener("resize",place
 window.addEventListener("resize",placeShell);
 if(window.visualViewport){ let lastH=window.visualViewport.height; window.visualViewport.addEventListener("resize",()=>{ const h=window.visualViewport.height; if(h>lastH+80&&!isTyping()) window.scrollTo(window.scrollX,window.scrollY); lastH=h; }); }
 
-/* ===== 말하기 입력: 받아쓰기 → 안 되면 기기 키보드 받아쓰기 ===== */
+/* ===== 말하기 입력 =====
+   한 번의 말하기 차례(TURN)는 민아가 '다 말했어요'를 누를 때 끝난다. 조용해졌다고 끝내지 않는다.
+   받아쓰기가 스스로 끊기면 지금까지의 말을 그대로 두고 이어서 말할 수 있게 한다. */
 let dictRoute=null, dictListening=false, dictBtn=null, kbdTipShown=false;
-let dictBuf="", dictSilT=null, dictDeliverT=null;
-const SILENCE_MS=2500;   // 말이 2.5초 멈추면 '다 말함'으로 봄
-const THINK_MS=12000;    // 말을 시작하기 전에는 생각할 시간을 충분히 줌
-function dictResetSilence(first){ clearTimeout(dictSilT); if(dictRoute&&dictRoute.continuous) return; if(IS_IOS&&DICT_WEB) return; dictSilT=setTimeout(()=>{ if(DICT&&dictListening){ if(first&&!dictBuf.trim()) toast("소리가 안 들렸어요. 🎤를 다시 누르고 말해요"); DICT.stop().catch(()=>{}); } },first?THINK_MS:SILENCE_MS); }
-function dictDeliver(){ clearTimeout(dictDeliverT); const t=dictBuf.trim(); dictBuf=""; if(t&&dictRoute&&dictRoute.final&&!dictRoute.continuous) dictRoute.final(t); }
+let TURN=null, turnTick=null, noLang=false;
+const NUDGE_MS=7000, REST_MS=45000, THINK_MS=40000;      // 말한 뒤 7초 조용하면 안내, 45초면 마이크만 쉼 / 말하기 전에는 40초까지 기다림
+
+/* --- 받아쓴 글 잇기: 같은 말이 겹쳐 들어오면 한 번만 남김 --- */
+const wsplit=s=>String(s||"").trim().split(/\s+/).filter(Boolean), wkey=w=>w.toLowerCase().replace(/[’‘`]/g,"'").replace(/[^a-z0-9'가-힣]/g,"");
+function joinSpeech(a,b){ const A=wsplit(a), B=wsplit(b); if(!A.length) return B.join(" "); if(!B.length) return A.join(" ");
+  const x=A.map(wkey), y=B.map(wkey);
+  for(let n=Math.min(x.length,y.length);n>0;n--){ let same=true; for(let k=0;k<n;k++) if(x[x.length-n+k]!==y[k]){ same=false; break; }
+    if(same) return A.slice(0,A.length-n).concat(B).join(" "); }      // 앞말의 끝과 새 말의 처음이 겹치면 이어 붙임
+  return A.concat(B).join(" "); }
+function tidySpeech(s){ const W=wsplit(s), K=W.map(wkey);                                                  // 세 낱말 이상이 바로 되풀이되면 한 번만
+  for(let n=Math.min(24,W.length>>1);n>=3;n--) for(let i=0;i+2*n<=W.length;){ let same=true; for(let k=0;k<n;k++) if(K[i+k]!==K[i+n+k]){ same=false; break; } if(same){ W.splice(i,n); K.splice(i,n); } else i++; }
+  return W.join(" "); }
+/* 인식 결과 목록 → 한 문장. 안드로이드는 말하는 도중의 결과를 모두 '확정'(확신도 0)으로 보내기도 하므로, 같은 말의 고친 판은 앞의 것을 바꿈 */
+function fromResults(R){ const P=[]; let piled=false;
+  for(let i=0;i<R.length;i++){ const a=R[i][0]||{}, t=String(a.transcript||"").trim(); if(!t) continue; const w=wsplit(t).map(wkey), prev=P[P.length-1];
+    if(prev&&prev.loose){ let k=0; while(k<prev.w.length&&k<w.length&&prev.w[k]===w[k]) k++; if(k>=Math.max(1,prev.w.length-1)&&w.length>=prev.w.length){ if(prev.fin) piled=true; P.pop(); } }
+    P.push({t,w,fin:!!R[i].isFinal,loose:!R[i].isFinal||!a.confidence}); }
+  return {text:tidySpeech(P.reduce((s,p)=>joinSpeech(s,p.t),"")),piled}; }
+/* 예전 판에서 'I want I want to I want to be'처럼 쌓인 글을 바로잡음 */
+function unpile(s){ const W=wsplit(s), K=W.map(wkey); if(W.length<2) return W.join(" "); let cur=[W[0]], key=[K[0]];
+  for(let i=1;i<W.length;){ let same=i+key.length<=W.length; for(let k=0;same&&k<key.length;k++) if(K[i+k]!==key[k]) same=false; if(same) i+=key.length; else { cur.push(W[i]); key.push(K[i]); i++; } }
+  return tidySpeech(cur.join(" ")); }
+function mendLive(o){ if(!o||o.mended) return o; o.mended=1; const N=s=>wordsOf(s).length;
+  if(Array.isArray(o.ownTexts)){ let cut=0; if(o.ownTexts.some(t=>N(t)-N(unpile(t))>=3)) o.ownTexts=o.ownTexts.map(t=>{ const c=unpile(t); cut+=N(t)-N(c); return c; });
+    if(cut){ o.spokenOwn=Math.min(o.spokenOwn||0,Math.max((o.spokenOwn||0)-cut,o.ownTexts.reduce((n,t)=>n+N(t),0)));
+      if(!o.i&&o.rvState&&Array.isArray(o.reviewItems)){ let most=0; o.reviewItems.forEach((it,k)=>{ const r=((o.rvState[k]||{}).rep||{}).m; if(r) most+=(r.tries||0)*N(it.model_en); }); if((o.spokenRep||0)>most) o.spokenRep=most; } } }
+  return o; }
+
+/* --- 말하기 차례 --- */
+function turnOpen(){ return !!TURN; }
+function turnText(){ return TURN?tidySpeech(joinSpeech(TURN.text,TURN.live)):""; }
+function dictStart(){ return DICT_WEB||noLang?DICT.start():DICT.start({language:"en"}); }
+function turnUi(){ const T=TURN; if(!T) return; const b=T.btn; if(!b||!document.body.contains(b)) return; const has=!!turnText();
+  b.classList.toggle("live",T.st==="on"); b.textContent=T.st==="on"?"✅ 다 말했어요":T.st==="end"?"✍️ 받아 적는 중…":T.st==="rest"?"🎤 이어서 말하기":"🎤 켜는 중…";
+  if(T.st==="rest"&&!T.route.field&&!T.doneB){ const d=T.doneB=document.createElement("button"); d.type="button"; d.className="iconbtn micbig dictdone"; d.textContent="✅ 다 말했어요"; d.onclick=()=>finishTurn(); b.insertAdjacentElement("afterend",d); }
+  if(T.st!=="rest"&&T.doneB){ T.doneB.remove(); T.doneB=null; }
+  if(T.route.continuous) return;
+  const msg=T.st==="on"?(T.nudged?`더 말해도 돼요. 다 말했으면 <b>✅ 다 말했어요</b>를 눌러요.`:`👂 듣고 있어요. 천천히 생각하며 말해도 돼요. 다 말하면 <b>✅</b>를 눌러요.`):T.st==="rest"&&has?(T.route.field?"마이크가 잠깐 쉬고 있어요. 이어서 말하거나 <b>보내기</b>를 눌러요.":"마이크가 잠깐 쉬고 있어요. 지금까지 한 말은 그대로 있어요."):"";
+  if(!T.hint){ const h=T.hint=document.createElement("div"); h.className="dicthint"; h.setAttribute("role","status"); const row=b.closest("#inrow"), box=b.closest(".tools"); if(row) row.insertBefore(h,row.querySelector(".nudge")||null); else (box||b).insertAdjacentElement("afterend",h); }
+  T.hint.classList.toggle("hidden",!msg); T.hint.classList.toggle("ask",!!T.nudged&&T.st==="on"); if(T.hint._m!==msg){ T.hint._m=msg; T.hint.innerHTML=msg; } }
+function closeTurn(){ const T=TURN; clearInterval(turnTick); TURN=null; dictListening=false; if(!T) return; clearTimeout(T.guard); if(T.hint) T.hint.remove(); if(T.doneB) T.doneB.remove();
+  if(T.btn){ T.btn.classList.remove("live"); T.btn.textContent=T.btn.dataset.label||"🎤 말하기"; } if(T.wake) T.wake.splice(0).forEach(f=>f()); return T; }
+function deliverTurn(T){ if(!T||TURN!==T) return; const t=turnText(); closeTurn(); diag("turn",T.why+" "+wordsOf(t).length+"w "+T.runs+"x");
+  if(t){ if(T.route.final) T.route.final(t); } else { if(!T.quiet&&!(IS_IOS&&DICT_WEB)) toast("소리가 안 들렸어요. 🎤를 다시 누르고 말해요"); if(T.route.empty) T.route.empty(); } }
+function restTurn(quiet){ const T=TURN; if(!T) return Promise.resolve(); if(quiet) T.quiet=true;                  // 마이크만 쉬고 말한 것은 남겨 둠
+  if(T.st==="rest") return Promise.resolve(); return new Promise(res=>{ T.wake.push(res); setTimeout(res,1800); if(T.st==="on"||T.st==="open"){ T.why="rest"; try{ DICT.stop().catch(()=>{}); }catch(e){} } }); }
+function finishTurn(why){ const T=TURN; if(!T||T.closing) return; T.why=why||"tap"; if(T.st==="rest"){ deliverTurn(T); return; }
+  T.closing=true; T.st="end"; turnUi(); T.guard=setTimeout(()=>deliverTurn(T),2600); try{ DICT.stop().catch(()=>{}); }catch(e){ deliverTurn(T); } }
+function stopDict(){ const on=!!TURN||dictListening; closeTurn(); if(DICT&&on){ try{ DICT.stop().catch(()=>{}); }catch(e){} } }      // 화면을 옮길 때: 넘기지 않고 닫기
+/* 따라 말하기: 문장을 끝까지 말한 것이 확인되면 저절로 마침 */
+function saidAll(T){ const g=T.route.target&&T.route.target(); if(!g) return !!T.route.quick&&wordsOf(turnText()).length>1; const A=align(g,turnText()); return A.st.length>0&&A.st.every(x=>x!=="miss"); }
+function tickTurn(){ const T=TURN; if(!T||T.st!=="on"||T.route.continuous) return; const q=Date.now()-T.at, has=!!turnText();
+  if(has&&q>1600&&saidAll(T)){ finishTurn("match"); return; }
+  if(has&&q>NUDGE_MS&&!T.nudged){ T.nudged=true; turnUi(); }
+  if(q>(has?REST_MS:THINK_MS)){ T.at=Date.now(); restTurn(); } }
 function initDictHandlers(){
   if(!DICT) return;
   try{
-    DICT.onPartial(({text})=>{ if(!dictRoute) return; dictResetSilence(); if(dictRoute.partial) dictRoute.partial(dictRoute.continuous?text:(dictBuf+" "+text).trim()); });
-    DICT.onFinal(({text})=>{ if(!dictRoute) return;
-      if(dictRoute.continuous){ if(dictRoute.final) dictRoute.final(text); return; }        // 1분 말하기: 이어 붙이기
-      dictBuf=(dictBuf+" "+text).trim(); if(dictRoute.partial) dictRoute.partial(dictBuf);   // 한 차례가 끝날 때까지 모아 둠
-      if(dictListening) dictResetSilence(); else { clearTimeout(dictDeliverT); dictDeliverT=setTimeout(dictDeliver,150); } });
-    DICT.onState(({state:st})=>{ const was=dictListening; dictListening=(st==="listening");
-      if(dictBtn&&document.body.contains(dictBtn)){ dictBtn.classList.toggle("live",dictListening); dictBtn.textContent=dictListening?"✅ 다 말했어요":(dictBtn.dataset.label||"🎤 말하기"); }
-      if(dictListening&&!was){ dictBuf=""; dictResetSilence(true); }
-      if(!dictListening&&was){ clearTimeout(dictSilT); if(dictBuf.trim()) dictDeliver(); else dictDeliverT=setTimeout(dictDeliver,450); } });   // 마이크가 꺼진 뒤 한 번에 넘김
+    const show=()=>{ const T=TURN; T.at=Date.now(); if(T.nudged){ T.nudged=false; turnUi(); } if(T.route.partial){ const t=turnText(); if(t) T.route.partial(t); } };
+    DICT.onPartial(({text})=>{ if(!TURN||!TURN.heard) return; if(!text&&!TURN.live) return; TURN.live=text||""; show(); });
+    DICT.onFinal(({text})=>{ if(!TURN||!TURN.heard) return; TURN.text=joinSpeech(TURN.text,text); TURN.live=""; show(); });
+    DICT.onState(({state:st,reason})=>{ const T=TURN; dictListening=(st==="listening"||st==="finishing")&&!!T;
+      if(!T){ if(st==="listening"){ try{ DICT.stop().catch(()=>{}); }catch(e){} } return; }
+      if(st==="listening"){ T.heard=true; T.at=Date.now(); T.nudged=false; if(T.closing) return; T.st="on"; clearInterval(turnTick); turnTick=setInterval(tickTurn,400); turnUi(); return; }
+      if(st!=="idle"||!T.heard) return;
+      T.runs++; if(reason==="viewer_stopped"&&!T.closing){ T.closing=true; T.why="tap"; }
+      if(T.closing||T.route.continuous){ clearTimeout(T.guard); T.guard=setTimeout(()=>deliverTurn(T),DICT_WEB?0:200); return; }
+      T.heard=false; clearInterval(turnTick);
+      if(turnText()){ T.st="rest"; T.why="rest"; turnUi(); T.wake.splice(0).forEach(f=>f()); }        // 받아쓰기가 스스로 끊김 → 말한 것은 두고 기다림
+      else { T.why=reason||"none"; deliverTurn(T); } });
   }catch(e){}
 }
 function kbdTip(){ if(kbdTipShown) return; kbdTipShown=true; toast("키보드의 🌐로 영어 키보드로 바꾸고, 키보드의 🎤를 눌러 말해요"); }
@@ -1036,7 +1099,7 @@ function openVoiceSheet(o){
   el.querySelector('[data-a="c"]').onclick=()=>{ ta.value=""; ta.focus({preventScroll:true}); };
   const r=el.querySelector('[data-a="r"]'); if(r) r.onclick=()=>o.replay();
   if(o.wire) o.wire(el);
-  const ok=()=>{ const v=ta.value.trim();
+  const ok=()=>{ const v=tidySpeech(ta.value);
     if(!v){ toast("키보드의 🎤를 눌러 말해 주세요"); ta.focus({preventScroll:true}); return; }
     if(HANGUL.test(v)&&!o.allowKo){ toast("한국어로 적혔어요. 🌐로 English 키보드로 바꾸고 다시 말해요"); ta.value=""; ta.focus({preventScroll:true}); return; }
     closeVoiceSheet(); if(o.onDone) o.onDone(v); };
@@ -1076,7 +1139,7 @@ function openDockVoice(btn,o){
   ta.addEventListener("input",()=>{ if(o.partial&&ta.value) o.partial(ta.value); });
   const r=bar.querySelector('[data-a="r"]'); if(r) r.onclick=()=>o.replay();
   bar.querySelector('[data-a="x"]').onclick=()=>closeDockVoice();
-  const ok=()=>{ const v=ta.value.trim();
+  const ok=()=>{ const v=tidySpeech(ta.value);
     if(!v){ toast("키보드의 🎤를 눌러 말해 주세요"); ta.focus({preventScroll:true}); return; }
     if(HANGUL.test(v)&&!o.allowKo){ toast("한국어로 적혔어요. 🌐로 English 키보드로 바꾸고 다시 말해요"); ta.value=""; ta.focus({preventScroll:true}); return; }
     closeDockVoice(); if(o.onDone) o.onDone(v); };
@@ -1088,7 +1151,7 @@ function openDockVoice(btn,o){
 }
 function closeDockVoice(){ if(!VB) return; const {bar,ta}=VB; VB=null; try{ta.blur();}catch(e){} bar.remove(); const di=document.getElementById("dockIn"); if(di&&!di.querySelector(":scope > :not(.hidden)")) document.getElementById("dock").classList.add("hidden"); }
 function voiceOpen(){ return !!(VB||VS); }
-function voiceText(){ return VB?VB.ta.value.trim():voiceSheetText(); }
+function voiceText(){ return tidySpeech(VB?VB.ta.value:voiceSheetText()); }
 function closeVoice(){ closeDockVoice(); closeVoiceSheet(); }
 function openVoice(btn,o){ document.querySelectorAll(".toast").forEach(x=>x.remove()); if(!openDockVoice(btn,o)) openVoiceSheet(o); }
 function kbdFallback(btn,route){
@@ -1103,16 +1166,18 @@ function micClick(btn,route){
   if(REC) stopRec();
   const kbd=()=>{ if(route.onFail) route.onFail(); else kbdFallback(btn,route); };
   if(!DICT||(IS_IOS&&DICT_WEB&&route.continuous)){ if(route.auto) return; stopSpeak(); kbd(); return; }
-  if(dictListening){ if(!route.auto) DICT.stop().catch(()=>{}); return; }
-  stopSpeak();
-  dictBtn=btn; dictRoute=route; btn.dataset.label=btn.dataset.label||btn.textContent;
-  if(DICT_WEB){ btn.textContent="🎤 켜는 중…"; if(!devGet().srOk) devSet({srAsk:Date.now(),srWhere:session?(session.isTest?"home":"lesson"):view}); }
-  DICT.start().catch(e=>{ const c=(e&&e.code)||""; btn.textContent=btn.dataset.label;
+  if(TURN&&TURN.btn===btn&&document.body.contains(btn)){ if(route.auto) return; if(TURN.st==="on"){ finishTurn(); return; } if(TURN.st!=="rest") return; }      // 한 번 더 누르면 마침, 쉬는 중이면 이어서
+  else { if(TURN){ if(route.auto) return; stopDict(); } TURN={btn,route,text:"",live:"",runs:0,wake:[],why:""}; }
+  stopSpeak(); const T=TURN; T.st="open"; T.quiet=false; T.nudged=false; T.at=Date.now(); T.heard=false; dictBtn=btn; dictRoute=route; btn.dataset.label=btn.dataset.label||btn.textContent; turnUi();
+  if(DICT_WEB&&!devGet().srOk) devSet({srAsk:Date.now(),srWhere:session?(session.isTest?"home":"lesson"):view});
+  dictStart().catch(e=>{ const c=(e&&e.code)||""; if(TURN!==T) return;
+    if(!DICT_WEB&&!noLang&&/unavailable|invalid_argument/.test(c)){ noLang=true; closeTurn(); toast("🎤를 한 번 더 눌러 주세요"); return; }
+    if(turnText()){ T.st="rest"; turnUi(); toast("마이크가 잠깐 끊겼어요. 🎤를 다시 눌러 이어서 말해요"); return; }
+    closeTurn();
     if(route.auto){ devSet({call:false}); toast("이 기기에서는 마이크가 저절로 켜지지 않아요. 🎤를 눌러 말해요"); return; }
     if(c==="not_granted"){ if(DICT_WEB) webDictFailed(); else DICT=null; toast("이 화면에서는 마이크를 바로 쓸 수 없어서 키보드로 말해요."); kbd(); }
     else if(DICT_WEB) toast("마이크가 잠깐 끊겼어요. 🎤를 다시 눌러 주세요."); });
 }
-function stopDict(){ if(DICT&&dictListening){ try{DICT.stop().catch(()=>{});}catch(e){} } }
 
 /* ===== 따라 말하기 점수 ===== */
 function wordsOf(s){return String(s||"").toLowerCase().replace(/[’']/g,"").replace(/[^a-z0-9 ]/g," ").split(/\s+/).filter(Boolean);}
@@ -1181,7 +1246,7 @@ function makeIosDict(){
           const began=()=>{ if(T.on||T.over) return; T.on=true; diag("sr-start"); cb.s({state:"listening"}); res(); clearTimeout(watch); watch=setTimeout(()=>{ if(!T.got&&!T.over){ diag("sr-deaf"); cb.deaf&&cb.deaf(); end(T,"deaf"); } },11000); };
           r.onstart=began; r.onaudiostart=began;
           r.onspeechstart=()=>{ T.sp=true; diag("sr-speech"); };
-          r.onresult=e=>{ began(); if(!T.got){ T.got=true; diag("sr-result"); } if(T.over) return; let F="",I=""; for(let i=0;i<e.results.length;i++){ const x=(e.results[i][0]&&e.results[i][0].transcript)||""; if(e.results[i].isFinal) F+=" "+x; else I+=" "+x; } T.finals=F.trim(); T.interim=I.trim(); cb.p({text:(T.finals+" "+T.interim).trim()}); };
+          r.onresult=e=>{ began(); if(!T.got){ T.got=true; diag("sr-result"); } if(T.over) return; T.finals=fromResults(e.results).text; cb.p({text:T.finals}); };
           r.onerror=e=>{ const c=(e&&e.error)||""; diag("sr-error",c); if(/not-allowed|service-not-allowed|audio-capture|language-not-supported/.test(c)){ live=null; end(T,"not_granted"); } };
           r.onend=()=>{ if(live===r) live=null; diag("sr-end"); if(!T.over&&!T.got&&T.on){ cb.none&&cb.none(); } end(T,T.got?"stopped":"no-speech"); };
           try{ r.start(); }catch(e){ live=null; diag("sr-throw",e&&e.name); end(T,"failed"); return; }
@@ -1194,29 +1259,30 @@ function useIosDict(){ DICT=makeIosDict(); DICT_WEB=true; initDictHandlers(); DI
   DICT.onDeaf(()=>{ iosDeafN++; if(iosDeafN>=1&&session){ devSet({iosOk:0,iosTry:0}); DICT=null; DICT_WEB=false; toast("사파리가 소리를 못 듣고 있어요. 키보드 🎤로 말해요"); if(session) setTimeout(()=>renderStage(),50); } }); }
 
 function makeWebDict(){
-  let rec=null, want=false, on=false, interim="", done=0, pend=null, quick=0, startedAt=0, stopT=null, stopRes=[], lastReason="";
+  let rec=null, want=false, on=false, said="", pend=null, quick=0, empty=0, startedAt=0, stopT=null, stopRes=[], lastReason="";
   const cb={p(){},f(){},s(){}};
-  const flush=()=>{ const t=interim.trim(); interim=""; if(t) cb.f({text:t}); };
+  const flush=()=>{ const t=said; said=""; if(t) cb.f({text:t}); };
   const idle=reason=>{ clearTimeout(stopT); flush(); if(on){ on=false; cb.s({state:"idle",reason}); } stopRes.splice(0).forEach(r=>r()); };
-  const spin=()=>{ const r=new SR(); rec=r; done=0; interim=""; startedAt=Date.now(); let got=false;
-    r.lang="en-US"; r.interimResults=true; r.maxAlternatives=1; try{ r.continuous=!IS_ANDROID; }catch(e){}
+  const spin=()=>{ const r=new SR(); rec=r; said=""; startedAt=Date.now(); let got=false;
+    r.lang="en-US"; r.interimResults=true; r.maxAlternatives=1; try{ r.continuous=!IS_ANDROID&&!devGet().srOne; }catch(e){}      // 안드로이드의 '계속 듣기'는 중간 결과를 모두 확정으로 보내 같은 말이 쌓임
     r.onstart=()=>{ if(rec!==r) return; if(!on){ on=true; cb.s({state:"listening"}); } if(pend){ pend.res(); pend=null; } };
-    r.onresult=e=>{ if(rec!==r) return; got=true; quick=0; const d=devGet(); if(!d.srOk||d.srFail) devSet({srOk:true,srFail:0,srAsk:0});
-      let live=""; const R=e.results; if(R.length<done) done=0;
-      for(let i=0;i<R.length;i++){ const t=(R[i][0]&&R[i][0].transcript||"").trim(); if(R[i].isFinal){ if(i>=done){ done=i+1; interim=""; if(t) cb.f({text:t}); } } else live+=" "+t; }
-      interim=live.trim(); if(interim) cb.p({text:interim}); };
+    r.onresult=e=>{ if(rec!==r) return; got=true; quick=0; empty=0; const d=devGet(); if(!d.srOk||d.srFail) devSet({srOk:true,srFail:0,srAsk:0});
+      const x=fromResults(e.results); if(x.piled&&!d.srOne){ devSet({srOne:1}); diag("sr-piled"); }
+      if(x.text){ said=x.text; cb.p({text:said}); } };                                     // 이번에 들은 말 전체를 매번 새로 만들어 넘김
     r.onerror=e=>{ if(rec!==r) return; const c=(e&&e.error)||""; lastReason=c;
       if(/not-allowed|service-not-allowed|audio-capture|language-not-supported/.test(c)){ want=false; if(pend){ const p=pend; pend=null; p.rej({code:"not_granted",error:c}); } } };
     r.onend=()=>{ if(rec!==r) return; flush();
-      if(!got&&Date.now()-startedAt<600) quick++;
-      if(want&&quick<3){ try{ spin(); return; }catch(e){} }             // 브라우저가 먼저 끊어도 말하는 차례가 끝나지 않았으면 이어서 들음
-      want=false; rec=null; if(pend){ const p=pend; pend=null; p.rej({code:lastReason==="network"?"network":"ended"}); } idle(lastReason||"stopped"); };
+      if(!got){ empty++; if(Date.now()-startedAt<600) quick++; }
+      const most=TURN&&TURN.route.continuous?60:IS_ANDROID?6:30;                            // 조용할 때 안드로이드는 다시 켤 때마다 '띵' 소리가 나므로 몇 번까지만
+      if(want&&quick<3&&empty<most){ try{ spin(); return; }catch(e){} }                     // 브라우저가 먼저 끊어도 차례가 끝나지 않았으면 이어서 들음
+      want=false; rec=null; if(pend){ const p=pend; pend=null; p.rej({code:lastReason==="network"?"network":"ended"}); } idle(lastReason||"silence"); };
     r.start(); };
+  const stop=()=>{ want=false; const r=rec; if(!r){ idle("stopped"); return Promise.resolve(); } const p=new Promise(res=>stopRes.push(res)); try{ r.stop(); }catch(e){}
+      clearTimeout(stopT); stopT=setTimeout(()=>{ if(rec===r){ rec=null; try{ r.abort(); }catch(e){} idle("stopped"); } },1500); return p; };   // 끝났다는 신호가 안 오는 기기 대비
   return {
-    start(){ if(want) return Promise.resolve(); want=true; quick=0; lastReason=""; return new Promise((res,rej)=>{ pend={res,rej}; try{ spin(); }catch(e){ want=false; pend=null; rej({code:"failed"}); } }); },
-    stop(){ want=false; const r=rec; if(!r){ idle("stopped"); return Promise.resolve(); } const p=new Promise(res=>stopRes.push(res)); try{ r.stop(); }catch(e){}
-      clearTimeout(stopT); stopT=setTimeout(()=>{ if(rec===r){ rec=null; try{ r.abort(); }catch(e){} idle("stopped"); } },1500); return p; },   // 끝났다는 신호가 안 오는 기기 대비
-    onPartial(f){ cb.p=f; }, onFinal(f){ cb.f=f; }, onState(f){ cb.s=f; } };
+    start(){ if(want) return Promise.resolve(); const go=()=>{ if(want) return Promise.resolve(); want=true; quick=0; empty=0; lastReason=""; return new Promise((res,rej)=>{ pend={res,rej}; try{ spin(); }catch(e){ want=false; pend=null; rej({code:"failed"}); } }); };
+      return rec?stop().then(go):go(); },                                                   // 앞의 듣기가 아직 닫히는 중이면 닫힌 뒤에 켬
+    stop, onPartial(f){ cb.p=f; }, onFinal(f){ cb.f=f; }, onState(f){ cb.s=f; } };
 }
 function useWebDict(){ if(IS_IOS){ useIosDict(); return; } DICT=makeWebDict(); DICT_WEB=true; initDictHandlers(); }
 function webDictFailed(){ const d=devGet(); if(IS_IOS) devSet({iosOk:0,iosTry:0}); devSet({srFail:(d.srFail||0)+1}); DICT=null; DICT_WEB=false; }
@@ -1369,7 +1435,7 @@ function renderSpeed(){
   mic.onclick=()=>micClick(mic,{kind:"own",prompt:`<div class="vneed">이 표현을 넣어 한 문장</div><div class="vtext">${esc(it.ko)}</div>`,partial:t=>{ heard.className="heard"; heard.textContent="🎙 "+t; },final:t=>{
     const ok=matchScore(keyText(it.en),t)>=60; first(ok); heard.className="heard"; heard.innerHTML="🎙 "+esc(t)+(ok?` <span class="score hi">✓ 바로 떠올렸어요!</span>`:' <span class="score mid">아래 표현이에요</span>'); if(ok&&!S.ok) S.ok2=true;
     if(!ok){ model.classList.remove("hidden"); setTimeout(()=>say(true),700); } }});
-  mic2.onclick=()=>micClick(mic2,{kind:"rep",partial:t=>{ heard2.textContent="🎙 "+t; },final:t=>{ const r=repResult(it.ex,t); bump(S.rep,"m",r.p); heard2.innerHTML=r.html; }});
+  mic2.onclick=()=>micClick(mic2,{kind:"rep",target:()=>it.ex,partial:t=>{ heard2.textContent="🎙 "+t; },final:t=>{ const r=repResult(it.ex,t); bump(S.rep,"m",r.p); heard2.innerHTML=r.html; }});
   gate(()=>[["뜻을 보고 말하기",S.ans],S.ans&&!S.ok&&!S.ok2?["따라 말하기",passed(S.rep.m)]:null],()=>{ stopDict(); session.sub++; renderStage(); }); }
 
 /* ===== 그때 그 이야기: 며칠 전 주제를 다시 말하고, 그때의 첫 시도와 비교 ===== */
@@ -1499,7 +1565,7 @@ function renderStory(){
   if(V.step===3){ const I=V.shI||(V.shI=libShadow(s));
     app.innerHTML=`${head}<div class="card"><div class="sub">세 문장이에요. 듣고 나서 <b>같은 빠르기와 억양</b>으로 따라 말해요.</div>${I.map((x,k)=>`<div class="model" style="margin-top:12px"><div class="en">${esc(s.L[x][0])}</div><div class="ko">${esc(s.L[x][1])}</div><div class="tools"><button class="iconbtn" type="button" data-p="${k}">🔊 듣기</button><button class="iconbtn" type="button" data-m="${k}">🎤 따라 말하기</button></div><div class="heard" data-h="${k}">${V.sh[k]&&passed(V.sh[k])?'<span class="score hi">✓ 했어요</span>':""}</div></div>`).join("")}</div>${nx}`; wire();
     app.querySelectorAll("[data-p]").forEach(b=>b.onclick=()=>{ const x=I[+b.dataset.p]; libSay(s,x,x,1); });
-    app.querySelectorAll("[data-m]").forEach(b=>{ const k=+b.dataset.m, x=I[k], hh=app.querySelector(`[data-h="${k}"]`); b.onclick=()=>{ recStop(); micClick(b,{kind:"rep",partial:t=>{ hh.textContent="🎙 "+t; },final:t=>{ const r=repResult(s.L[x][0],t); V.sh[k]=V.sh[k]||{tries:0,best:0}; V.sh[k].tries++; V.sh[k].best=Math.max(V.sh[k].best,r.p); V.w=(V.w||0)+wordsOf(t).length; hh.innerHTML=r.html; re(); }}); }; });
+    app.querySelectorAll("[data-m]").forEach(b=>{ const k=+b.dataset.m, x=I[k], hh=app.querySelector(`[data-h="${k}"]`); b.onclick=()=>{ recStop(); micClick(b,{kind:"rep",target:()=>s.L[x][0],partial:t=>{ hh.textContent="🎙 "+t; },final:t=>{ const r=repResult(s.L[x][0],t); V.sh[k]=V.sh[k]||{tries:0,best:0}; V.sh[k].tries++; V.sh[k].best=Math.max(V.sh[k].best,r.p); V.w=(V.w||0)+wordsOf(t).length; hh.innerHTML=r.html; re(); }}); }; });
     next("내 이야기 하기 ▶",()=>I.every((x,k)=>passed(V.sh[k])),()=>"세 문장을 모두 따라 말해요"); return; }
   /* 마지막: 이야기한 사람이 되묻는 말에 내 생각으로 대답 */
   const R=s.R[(((libState()[s.id]||{}).n)||0)%s.R.length], min=Math.max(4,Math.min(10,LEVELS[curLv()].min)), Y=V.say||(V.say={n:0,text:""});
@@ -1646,6 +1712,7 @@ function renderHome(){
   app.innerHTML=`
     <div class="row spread" style="flex-wrap:nowrap"><div class="brand">🌱 ${esc(state.child)}의 매일 영어회화</div>${sndSlot()}</div>
     <div class="sub" style="margin:2px 0 14px">${did?"오늘도 영어로 말했어요. 내일 또 만나요!":gap>=3&&state.lessonCount?`${gap}일 만이에요, 반가워요! 배운 표현부터 가볍게 꺼내 볼까요?`:`${TUTOR} 선생님과 하루 ${tot}분, 귀로 듣고 입으로 말하기`}</div>
+    ${WEB?"":`<div class="card" style="border-color:var(--accent)"><b>📦 새 주소로 옮겼어요</b><div class="sub" style="margin-top:4px">이제 로그인 없이 열리는 새 판을 써요. 지금까지의 기록도 옮겨 두었어요. 이 화면에서 한 수업은 새 판에 이어지지 않아요.</div><a class="btn block accent" style="margin-top:12px;text-decoration:none;text-align:center" href="https://claude.ai/artifact/M9MxzxaKghLkBspsfDZVbi" target="_blank" rel="noopener">민아의 공부 서랍장에서 열기</a></div>`}
     <div class="card">
       <div class="row" style="gap:10px;margin-bottom:14px">
         <div class="stat"><b>${m.lessonNo}</b><span class="sub">레슨 / 365</span></div>
@@ -1794,7 +1861,7 @@ function renderSetup(){
     q("chk2").onclick=()=>openVoiceSheet({title:"받아쓰기 확인",allowKo:true,promptHtml:`<div class="sub" style="color:inherit;font-weight:800">이렇게 말해 보세요</div><div class="en">Hello, my name is ${esc(kid)}.</div>`,onDone:check});
   }
 
-  if(q("chk3")) q("chk3").onclick=()=>{ if(!DICT) useWebDict(); const r3=q("r3"); micClick(q("chk3"),{partial:t=>{r3.className="heard";r3.textContent="🎙 "+t;},final:t=>{ r3.className="heard"; r3.textContent="🎉 잘 들려요: "+t; const p=q("p3"); if(p){p.textContent="✓ 돼요";p.className="pill on";} },
+  if(q("chk3")) q("chk3").onclick=()=>{ if(!DICT) useWebDict(); const r3=q("r3"); micClick(q("chk3"),{quick:true,partial:t=>{r3.className="heard";r3.textContent="🎙 "+t;},final:t=>{ r3.className="heard"; r3.textContent="🎉 잘 들려요: "+t; const p=q("p3"); if(p){p.textContent="✓ 돼요";p.className="pill on";} },
       onFail:()=>{ r3.className="heard wait"; r3.textContent="이 화면에서는 바로 말하기가 켜지지 않았어요. "+BROWSER+"에서 열어 보거나, 키보드로 말하기를 써 주세요."; }}); };
   if(q("toKbd")) q("toKbd").onclick=()=>{ stopDict(); devSet({input:"kbd"}); DICT=null; DICT_WEB=false; renderSetup(); };
   if(q("iosOff")) q("iosOff").onclick=()=>{ stopDict(); devSet({input:"",iosOk:0,iosTry:0}); DICT=null; DICT_WEB=false; renderSetup(); placeSound(); };
@@ -1847,6 +1914,7 @@ function gate(getItems,onPass){
       box.classList.toggle("hidden",!its.length||b.classList.contains("hidden")); }
     b.classList.toggle("locked",!ok); };
   btn.onclick=()=>{ const its=items();
+    if(turnOpen()&&turnText()){ toast("아직 말하는 차례예요. 다 말했으면 ✅ 다 말했어요를 눌러요"); return; }
     if(its.every(x=>x[1])){ session.updMission=null; onPass(); return; }
     upd(); toast("먼저 할 일: "+its.filter(x=>!x[1]).map(x=>x[0]).join(" · "));
     const box=document.getElementById("mission"); if(box){ box.classList.remove("shake"); void box.offsetWidth; box.classList.add("shake"); } };
@@ -1880,7 +1948,7 @@ function getLive(any){ let a=null; try{ a=JSON.parse(localStorage.getItem(LIVE_K
   return o; }
 document.addEventListener("visibilitychange",()=>{ if(document.hidden&&session) saveLive(false); });
 window.addEventListener("pagehide",()=>{ if(session) saveLive(false); });
-function resumeSession(o){
+function resumeSession(o){ mendLive(o);
   const m=lessonMeta(o.lessonNo);
   if(o.lv){ m.lv=o.lv; m.V=LEVELS[o.lv]; m.rate=m.V.rate; m.maxw=m.V.maxw; }
   if(o.L&&o.L.title_ko&&(!o.L.tid||o.L.tid!==m.topic.id)) m.w=Object.assign({},m.w,{th:o.L.title_ko,fn:o.L.goal_ko||m.w.fn,q:o.L.fluency_q_en||"",st:(o.L.expressions||[]).slice(0,3).map(e=>e.en),vo:(o.L.vocab||[]).map(v=>v.en)});      // 예전 방식의 주제로 하던 수업은 그 주제 그대로
@@ -2065,7 +2133,7 @@ function renderReview(){
     model.classList.remove("hidden"); if(!ok) setTimeout(()=>speak([{text:it.model_en,role:"learner"}],{auto:true}),800); }});
   document.getElementById("sayM").onclick=()=>speak([{text:it.model_en,role:"learner"}]);
   const mic2=document.getElementById("mic2"), heard2=document.getElementById("heard2");
-  mic2.onclick=()=>micClick(mic2,{kind:"rep",partial:t=>{heard2.textContent="🎙 "+t;},final:t=>{const r=repResult(it.model_en,t);bump(RV.rep,"m",r.p);heard2.innerHTML=r.html;}});
+  mic2.onclick=()=>micClick(mic2,{kind:"rep",target:()=>it.model_en,partial:t=>{heard2.textContent="🎙 "+t;},final:t=>{const r=repResult(it.model_en,t);bump(RV.rep,"m",r.p);heard2.innerHTML=r.html;}});
   gate(()=>[["질문에 대답하기",RV.ans], RV.ans&&!RV.ok?["예시 문장 따라 말하기",passed(RV.rep.m)]:null],()=>{ stopDict(); session.sub++; renderStage(); });
   if(ea) setTimeout(()=>ea.play(1,true),450);
 }
@@ -2141,7 +2209,7 @@ function renderChat(s){
   const addGoalCard=i=>{ const g=G[i], f=document.createElement("div"); f.className="fb"; const id="gl"+i;
     f.innerHTML=`<b>🎯 남은 미션: ${esc(g.ko)}</b><br><span class="en">${esc(g.say)}</span><div class="tools"><button class="iconbtn" data-a="s" style="padding:6px 10px">🔊 듣기</button><button class="iconbtn" id="${id}" style="padding:6px 10px">🎤 이렇게 말하기</button></div><div class="heard" data-h="1"></div>`;
     chat.appendChild(f); f.querySelector('[data-a="s"]').onclick=()=>speak([{text:g.say,role:"learner"}]); const hh=f.querySelector("[data-h]"), b=f.querySelector("#"+id);
-    b.onclick=()=>micClick(b,{kind:"rep",partial:t=>{hh.textContent="🎙 "+t;},final:t=>{ const r=repResult(g.say,t); C.gt=C.gt||{}; bump(C.gt,i,r.p); hh.innerHTML=r.html; if(passed(C.gt[i])){ C.goals[i]=2; drawGoals(); b.classList.add("hidden"); hh.innerHTML+='<span class="score hi">✓ 미션 완료</span>'; } }}); };
+    b.onclick=()=>micClick(b,{kind:"rep",target:()=>g.say,partial:t=>{hh.textContent="🎙 "+t;},final:t=>{ const r=repResult(g.say,t); C.gt=C.gt||{}; bump(C.gt,i,r.p); hh.innerHTML=r.html; if(passed(C.gt[i])){ C.goals[i]=2; drawGoals(); b.classList.add("hidden"); hh.innerHTML+='<span class="score hi">✓ 미션 완료</span>'; } }}); };
   C.history.forEach(h=>{ if(h.r==="t") addTutor(h.text,h.ko,false); else { addStudent(h.text); addFb(h); } });
   if(C.done) leftGoals().forEach(addGoalCard);
   const updChatPrompt=()=>{ const cp=$("chatPrompt"); if(!cp||DICT) return; const t=chat.querySelectorAll(".bub.t"), ear=t[t.length-1]; if(!ear||!ear.play){ cp.classList.add("hidden"); return; }
@@ -2152,8 +2220,8 @@ function renderChat(s){
   /* 통화처럼 대화하기: Emma 말이 끝나면 마이크가 저절로 켜지고, 말이 끝나면 저절로 보내기 */
   const callOn=()=>!!DICT&&!IS_IOS&&!!devGet().call, cbtn=$("callBtn");
   const drawCall=()=>{ if(cbtn){ cbtn.textContent=callOn()?"📞 통화 모드 켜짐":"📞 통화 모드"; cbtn.classList.toggle("on",callOn()); } };
-  if(cbtn) cbtn.onclick=()=>{ devSet({call:!devGet().call}); drawCall(); if(callOn()){ toast("Emma 말이 끝나면 마이크가 저절로 켜져요"); autoMic(); } else stopDict(); }; drawCall();
-  const autoMic=()=>{ if(!callOn()||C.done||C.busy||C.pending||pendingUp()||dictListening||!document.body.contains(chat)) return; const b=$("mic"); if(b) talk(b,true); };
+  if(cbtn) cbtn.onclick=()=>{ devSet({call:!devGet().call}); drawCall(); if(callOn()){ toast("Emma 말이 끝나면 마이크가 저절로 켜져요. 다 말하면 ✅를 눌러 보내요"); autoMic(); } else stopDict(); }; drawCall();
+  const autoMic=()=>{ if(!callOn()||C.done||C.busy||C.pending||pendingUp()||turnOpen()||!document.body.contains(chat)) return; const b=$("mic"); if(b) talk(b,true); };
   if(!C.history.length){ const op=T?T.opening:s.opening; C.history.push({r:"t",text:op,ko:""}); C.hint=s.phase==="warm"?"It was ... because ...":(T&&T.fmt==="ask"?"What ... ? / Did you ... ?":"I think ... because ..."); C.hintShown=false; addTutor(op,"",true); }
   setHint();
   const chatGate=()=>gate(()=>[[`대답하기 ${Math.min(C.turns,s.turns)}/${s.turns}`,C.done],["고친 문장 말하기",!pendingUp()],C.done&&G.length?[`미션 ${G.length-leftGoals().length}/${G.length}`,!leftGoals().length]:null],nextStage);
@@ -2161,8 +2229,9 @@ function renderChat(s){
   if(hintBtn) hintBtn.onclick=()=>{ C.hintShown=true; session.hints++; setHint(); speak([{text:C.hint.replace(/\.\.\./g," "),role:"learner"}]); };
   const msg=$("msg"), mic=$("mic"), send=$("send");
   const markStart=()=>{ if(C.tutorDoneAt){ const sec=(Date.now()-C.tutorDoneAt)/1000; if(sec<120) session.latencies.push(Math.round(sec*10)/10); C.tutorDoneAt=null; } };
-  function talk(btn,auto){ if(!auto) markStart(); const began=auto?C.tutorDoneAt:null, base=(IS_IOS&&DICT_WEB)||C.nudge?msg.value.trim():"", add=t=>(base+" "+t).trim();
-    micClick(btn,{field:msg,title:"선생님께 대답하기",auto:!!auto,onSubmit:()=>doSend(),partial:t=>{ if(began&&C.tutorDoneAt) markStart(); msg.value=add(t); updWc(); },final:t=>{ msg.value=add(t); updWc(); if(callOn()) setTimeout(()=>{ if(msg.value.trim()) doSend(); },350); }}); }
+  let sendWait=false;
+  function talk(btn,auto){ if(!auto) markStart(); if(!turnOpen()) sendWait=false; const began=auto?C.tutorDoneAt:null, base=(IS_IOS&&DICT_WEB)||C.nudge?msg.value.trim():"", add=t=>(base+" "+t).trim();
+    micClick(btn,{field:msg,title:"선생님께 대답하기",auto:!!auto,onSubmit:()=>doSend(),partial:t=>{ if(began&&C.tutorDoneAt) markStart(); msg.value=add(t); updWc(); },final:t=>{ const go=sendWait||callOn(); sendWait=false; msg.value=add(t); updWc(); if(go) setTimeout(()=>{ if(msg.value.trim()) doSend(); },60); },empty:()=>{ const go=sendWait; sendWait=false; if(go&&msg.value.trim()) doSend(); }}); }
   function updWc(){ const el=$("wc"); if(!el) return; const n=wordsOf(msg.value).length; el.textContent=`${n}/${needW}단어`; el.className="pill "+(n>=needW?"on":""); }
   const hideNudge=()=>{ const el=$("nudge"); if(el) el.classList.add("hidden"); };
   /* 레벨보다 짧으면 보내기 전에 한 번만 '조금 더' 권하고, 두 번째에는 그대로 보냄 */
@@ -2205,6 +2274,7 @@ function renderChat(s){
     revealPending();
   };
   const doSend=async()=>{
+    if(turnOpen()&&!C.busy&&!C.done){ if(TURN.st==="rest") stopDict(); else { if(turnText()||msg.value.trim()) { sendWait=true; finishTurn("send"); } return; } }
     const text=msg.value.trim(); if(!text||C.busy||C.done) return;
     const pu=pendingUp(); if(pu){ toast("먼저 위의 문장을 🎤로 고쳐 말해요"); const ub=[...chat.querySelectorAll('.fb [id^="up"]:not(.hidden)')].pop(); if(ub) ub.scrollIntoView({block:"nearest"}); return; }
     if(!DICT&&HANGUL.test(text)&&!C.koTip){ C.koTip=true; toast("영어 키보드(🌐)로 바꾸면 영어로 받아 적혀요"); }
@@ -2247,7 +2317,7 @@ function renderExpr(){
     const ask=earItem({en:e.ask_en,label:"🎧 "+TUTOR,slow:true}); document.getElementById("askBox").appendChild(ask);
     const ownCard=document.getElementById("ownCard");
     const heard=document.getElementById("heard"), mic=document.getElementById("mic");
-    mic.onclick=()=>micClick(mic,{kind:"rep",need:`예문 따라 말하기 (${Math.min(S.rep+1,2)}/2)`,partial:t=>{heard.className="heard";heard.textContent="🎙 "+t;},final:t=>{
+    mic.onclick=()=>micClick(mic,{kind:"rep",target:()=>e.example_en,need:`예문 따라 말하기 (${Math.min(S.rep+1,2)}/2)`,partial:t=>{heard.className="heard";heard.textContent="🎙 "+t;},final:t=>{
       const r=repResult(e.example_en,t), p=r.p; S.rep++; S.best=Math.max(S.best,p); session.exprScores[k]=S.best;
       heard.className="heard"; heard.innerHTML=r.html+`<span class="sub">(${Math.min(S.rep,2)}/2)</span>`;
       ex1.reveal(false); ex2.reveal(false);
@@ -2276,7 +2346,7 @@ function renderExpr(){
         list.appendChild(row);
         if(better){ row.querySelector("[data-s]").onclick=()=>speak([{text:better,role:"learner"}]); const hh=row.querySelector("[data-h]"), b=row.querySelector("#xf"+j); let c=false;
           if(passed(session.xfState[j])) hh.innerHTML='<span class="score hi">✓ 따라 말했어요</span>';
-          b.onclick=()=>micClick(b,{kind:"rep",partial:t=>{hh.textContent="🎙 "+t;},final:t=>{const r=repResult(better,t),p=r.p;bump(session.xfState,j,p);hh.innerHTML=r.html+(passed(session.xfState[j])?' <span class="score hi">✓ 통과</span>':"");if(p>=PASS&&!c){c=true;session.uptake++;}}});
+          b.onclick=()=>micClick(b,{kind:"rep",target:()=>better,partial:t=>{hh.textContent="🎙 "+t;},final:t=>{const r=repResult(better,t),p=r.p;bump(session.xfState,j,p);hh.innerHTML=r.html+(passed(session.xfState[j])?' <span class="score hi">✓ 통과</span>':"");if(p>=PASS&&!c){c=true;session.uptake++;}}});
           if(!session.notes.some(n=>n.said===x.said&&n.better===better)) session.notes.push({said:x.said,better,tip:f.tip_ko||"",tag:TAGS[f.tag]?f.tag:"",level:"must",ko:f.ko||""}); } }); refreshMission(); };
     if(session.exprFb){ show(session.exprFb); return; }
     if(!SAMPLE){ show([]); return; }
@@ -2375,7 +2445,7 @@ function renderDialog(){
   const ea=earItem({en:l.en,ko:l.ko,label:(l.s==="A"?"🎧 "+D.a_name:"🙋 "+D.b_name),role:l.s==="A"?"partner":"learner",slow:true});
   document.getElementById("earBox").appendChild(ea);
   const heard=document.getElementById("heard"), mic=document.getElementById("mic");
-  mic.onclick=()=>micClick(mic,{kind:"rep",need:"들은 그대로, 같은 리듬으로 따라 말해요",partial:t=>{heard.className="heard";heard.textContent="🎙 "+t;},final:t=>{const r=repResult(l.en,t),p=r.p;session.shadowScores[j]=Math.max(session.shadowScores[j]||0,p);bump(session.shadowTries,j,p);heard.className="heard";heard.innerHTML=r.html;ea.reveal(false);}});
+  mic.onclick=()=>micClick(mic,{kind:"rep",target:()=>l.en,need:"들은 그대로, 같은 리듬으로 따라 말해요",partial:t=>{heard.className="heard";heard.textContent="🎙 "+t;},final:t=>{const r=repResult(l.en,t),p=r.p;session.shadowScores[j]=Math.max(session.shadowScores[j]||0,p);bump(session.shadowTries,j,p);heard.className="heard";heard.innerHTML=r.html;ea.reveal(false);}});
   heard.after(recordRow(l.en));
   gate(()=>[["들은 그대로 따라 말하기",passed(session.shadowTries[j])]],()=>{stopDict();session.sub++;renderStage();});
   setTimeout(()=>ea.play(1,true),450);
@@ -2410,7 +2480,7 @@ function renderRole(){
   document.getElementById("idk").onclick=()=>{ if(model.classList.contains("hidden")) session.hints++; showModel(); speak([{text:b.en,role:"learner"}]); };
   document.getElementById("sayB").onclick=()=>speak([{text:b.en,role:"learner"}]);
   const mic2=document.getElementById("mic2"), heard2=document.getElementById("heard2");
-  mic2.onclick=()=>micClick(mic2,{kind:"rep",partial:t=>{heard2.textContent="🎙 "+t;},final:t=>{const r=repResult(b.en,t),p=r.p;session.roleScores[k]=Math.max(session.roleScores[k]||0,p);bump(session.roleTries,k,p);heard2.innerHTML=r.html;}});
+  mic2.onclick=()=>micClick(mic2,{kind:"rep",target:()=>b.en,partial:t=>{heard2.textContent="🎙 "+t;},final:t=>{const r=repResult(b.en,t),p=r.p;session.roleScores[k]=Math.max(session.roleScores[k]||0,p);bump(session.roleTries,k,p);heard2.innerHTML=r.html;}});
   if(session.ownDone[k]||session.roleTries[k]) showModel();
   gate(()=>[["내 말로 대답하기 (어려우면 '모르겠어요' → 예시 따라 말하기)",!!session.ownDone[k]||passed(session.roleTries[k])]],()=>{stopDict();session.sub++;renderStage();});
   setTimeout(()=>ea.play(1,true),450);
@@ -2503,7 +2573,7 @@ function renderClinic(){
   const play=(mul,auto)=>speak([{text:sayRaw,role:"tutor"}],{rateMul:mul,auto:!!auto});
   document.getElementById("sayN").onclick=()=>play(1); document.getElementById("sayS").onclick=()=>play(0.8); document.getElementById("recBox").appendChild(recordRow(sayRaw));
   const heard=document.getElementById("heard"), mic=document.getElementById("mic");
-  mic.onclick=()=>micClick(mic,{kind:"rep",prompt:`<div class="vneed">소리 클리닉: ${esc(u.t)}</div><div class="vtext">${clinicLine(t.d)}</div>`,replay:()=>play(1),partial:x=>{heard.className="heard";heard.textContent="🎙 "+x;},final:x=>{
+  mic.onclick=()=>micClick(mic,{kind:"rep",target:()=>say,prompt:`<div class="vneed">소리 클리닉: ${esc(u.t)}</div><div class="vtext">${clinicLine(t.d)}</div>`,replay:()=>play(1),partial:x=>{heard.className="heard";heard.textContent="🎙 "+x;},final:x=>{
     const r=repResult(say,x); K.scores[k-1]=Math.max(K.scores[k-1]||0,r.p); bump(K.tries,k,r.p); heard.className="heard"; heard.innerHTML=r.html+(r.p<PASS&&!t.weak?`<div class="sub">💡 ${u.tip}</div>`:"");
     if(t.weak){ const A=align(say,x); A.tokens.forEach((w,i)=>{ const o=(state.weakWords||{})[w]; if(o&&A.st[i]==="ok"){ o.n--; if(o.n<=0) delete state.weakWords[w]; state.growAt=Date.now(); } }); } }});
   gate(()=>[["듣고 똑같이 말하기",passed(K.tries[k])]],()=>{ stopDict(); stopRec(); session.sub++; renderStage(); });
@@ -2527,7 +2597,7 @@ function renderVocab(){
     app.querySelectorAll(".vchip").forEach(b=>b.onclick=()=>{speak(L.vocab[+b.dataset.i].en);mark(+b.dataset.i);refreshMission();});
     document.getElementById("all").onclick=()=>{ speak(L.vocab.map(v=>({text:v.en}))); L.vocab.forEach((v,i)=>mark(i)); refreshMission(); };
     app.querySelectorAll("[data-ns]").forEach(b=>b.onclick=()=>speak([{text:NT[+b.dataset.ns].en,role:"tutor"},{text:NT[+b.dataset.ns].ex_en,role:"learner"}]));
-    NT.forEach((x,i)=>{ const b=document.getElementById("nt"+i), hh=app.querySelector(`[data-nh="${i}"]`); b.onclick=()=>micClick(b,{kind:"rep",prompt:`<div class="vlab">🙋 예문을 따라 말해요</div><div class="vtext">${esc(x.ex_en)}</div>`,replay:()=>speak([{text:x.ex_en,role:"learner"}]),partial:t=>{hh.textContent="🎙 "+t;},final:t=>{ const r=repResult(x.ex_en,t); bump(NS_,i,r.p); hh.innerHTML=r.html; }}); });
+    NT.forEach((x,i)=>{ const b=document.getElementById("nt"+i), hh=app.querySelector(`[data-nh="${i}"]`); b.onclick=()=>micClick(b,{kind:"rep",target:()=>x.ex_en,prompt:`<div class="vlab">🙋 예문을 따라 말해요</div><div class="vtext">${esc(x.ex_en)}</div>`,replay:()=>speak([{text:x.ex_en,role:"learner"}]),partial:t=>{hh.textContent="🎙 "+t;},final:t=>{ const r=repResult(x.ex_en,t); bump(NS_,i,r.p); hh.innerHTML=r.html; }}); });
     gate(()=>[canSpeak()?[`단어 모두 듣기 ${Math.min(VH.length,L.vocab.length)}/${L.vocab.length}`,VH.length>=L.vocab.length]:null,NT.length?[`원어민 표현 말하기 ${NT.filter((x,i)=>passed(NS_[i])).length}/${NT.length}`,NT.every((x,i)=>passed(NS_[i]))]:null],()=>{ stopDict(); session.sub++; renderStage(); });
     return; }
   const V=L.vocab.map((v,i)=>({v,i})).filter(x=>x.v.ko&&HANGUL.test(x.v.ko)), off=session.m.dayInWeek%2?0:Math.max(0,V.length-4), Q=V.slice(off,off+4), C=session.vc||(session.vc={i:0,st:{}});
@@ -2568,7 +2638,7 @@ function renderFixit(){
   mic.onclick=()=>micClick(mic,{kind:"rep",prompt:`<div class="vneed">고쳐서 말해요</div><div class="vlab">${esc(it.said)}</div>${it.ko?`<div class="ko">${esc(it.ko)}</div>`:""}${it.tip?`<div class="ko">💡 ${esc(it.tip)}</div>`:""}`,partial:t=>{heard.className="heard";heard.textContent="🎙 "+t;},final:t=>{
     S.tries++; const ok=fixOk(it.said,it.better,t); S.ok=S.ok||ok; const r=repResult(it.better,t,!ok); heard.className="heard"; heard.innerHTML=r.html+(ok?'<span class="score hi">⭐ 기억해서 고쳤어요!</span>':""); model.classList.remove("hidden");
     if(!ok) setTimeout(()=>speak([{text:it.better,role:"learner"}],{auto:true}),800); }});
-  mic2.onclick=()=>micClick(mic2,{kind:"rep",partial:t=>{heard2.textContent="🎙 "+t;},final:t=>{ const r=repResult(it.better,t); bump(S.rep,"m",r.p); heard2.innerHTML=r.html; }});
+  mic2.onclick=()=>micClick(mic2,{kind:"rep",target:()=>it.better,partial:t=>{heard2.textContent="🎙 "+t;},final:t=>{ const r=repResult(it.better,t); bump(S.rep,"m",r.p); heard2.innerHTML=r.html; }});
   gate(()=>[["기억해서 고쳐 말하기",S.tries>=1],S.tries>=1&&!S.ok?["업그레이드 문장 따라 말하기",passed(S.rep.m)]:null],()=>{ stopDict(); session.sub++; renderStage(); });
 }
 
@@ -2581,8 +2651,8 @@ function timedTalk(host,o){
     <div class="tools" style="justify-content:center"><button class="btn accent" id="go" type="button">▶ 시작하고 말하기</button><button class="btn ghost sm hidden" id="stopBtn" type="button">✓ 다 말했어요</button></div>
     <textarea id="fluBox" lang="en" autocorrect="off" spellcheck="false" placeholder="${DICT?"말하면 여기에 글자로 나와요":"시작을 누른 뒤 키보드의 🎤로 계속 말해요"}" style="margin-top:10px;min-height:110px"></textarea><div class="heard" id="fres"></div>`;
   host.appendChild(el);
-  const go=el.querySelector("#go"), stopBtn=el.querySelector("#stopBtn"), box=el.querySelector("#fluBox"), clock=el.querySelector("#clock"); let started=0, finished=false, committed="";
-  const finish=()=>{ if(finished) return; finished=true; clearInterval(fluTimer); const ended=Date.now(); stopDict(); if(voiceOpen()){ const vt=voiceText(); if(vt) box.value=vt; closeVoice(); }
+  const go=el.querySelector("#go"), stopBtn=el.querySelector("#stopBtn"), box=el.querySelector("#fluBox"), clock=el.querySelector("#clock"); let started=0, finished=false;
+  const finish=()=>{ if(finished) return; finished=true; clearInterval(fluTimer); const ended=Date.now(); if(turnOpen()) finishTurn("time"); if(voiceOpen()){ const vt=voiceText(); if(vt) box.value=vt; closeVoice(); }
     setTimeout(()=>{ if(!document.body.contains(el)) return; const text=box.value.trim(), used=Math.min(Math.max(5,Math.round((ended-started)/1000)),secs), words=wordsOf(text).length, wpm=Math.round(words/(used/60));
       go.classList.add("hidden"); stopBtn.classList.add("hidden");
       const nb=document.createElement("button"); nb.className="btn block"; nb.style.marginTop="12px"; const again=words<(o.min||5)&&!o.retried;
@@ -2591,7 +2661,7 @@ function timedTalk(host,o){
       else { o.onDone({text,secs:used,words,wpm},el.querySelector("[data-coach]")); nb.textContent=o.nextLabel||"다음 ▶"; nb.onclick=()=>o.onNext(); }
       dockShow(nb); },DICT?900:50); };
   const start=()=>{ stopSpeak(); if(o.onStart) o.onStart(); started=Date.now(); go.classList.add("hidden"); stopBtn.classList.remove("hidden");
-    if(DICT) micClick(go,{continuous:true,partial:t=>{box.value=(committed+" "+t).trim();},final:t=>{committed=(committed+" "+t).trim();box.value=committed;},onFail:()=>{ openKbd(); }}); else openKbd();
+    if(DICT) micClick(go,{continuous:true,partial:t=>{box.value=t;},final:t=>{box.value=t;},onFail:()=>{ openKbd(); }}); else openKbd();
     fluTimer=setInterval(()=>{ const left=secs-Math.floor((Date.now()-started)/1000); clock.textContent=Math.max(0,left); const vc=document.getElementById("vsClock"); if(vc) vc.textContent=Math.max(0,left); if(left<=0) finish(); },250); };
   const openKbd=()=>openVoice(go,{headHtml:`⏱ <b id="vsClock" style="font-size:1.3rem;color:var(--accent)">${secs}</b>초 · 키보드 🎤로 멈추지 말고 계속 말해요`,title:"계속 말하기",promptHtml:o.promptHtml||"",onDone:t=>{ box.value=t; finish(); }});
   go.onclick=start; stopBtn.onclick=finish;
@@ -2903,7 +2973,7 @@ let capsReady=null;
   view="home";
   if(state.named) render(); else app.innerHTML=`<div class="card center"><div class="spin"></div><div class="sub">이 기기에 맞게 준비하는 중…</div></div>`;
   capsReady=initCaps();
-  await capsReady; capsLoaded=true; diag("open",WEB?"v15w":"v15");
+  await capsReady; capsLoaded=true; diag("open",WEB?"v16w":"v16");
   if(WEB&&(WEB.status==="nokey"||WEB.status==="badkey"||(WEB.status==="offline"&&!loadLocal()))){ const off=WEB.status==="offline"; view="locked";
     app.innerHTML=`<div class="card center" style="margin-top:8vh"><div class="big">${off?"📶":"🗄"}</div><h2 style="margin:10px 0 4px;font-size:1.3rem">${off?"인터넷에 연결되지 않았어요":"공부 서랍장에서 열어 주세요"}</h2><p class="note">${off?"연결을 확인하고 다시 눌러 주세요. 지금까지의 기록은 그대로 있어요.":"이 주소에는 학습 열쇠가 없거나 바뀌었어요. 서랍장의 '매일 영어회화'를 누르면 바로 열려요."}</p><button class="btn block" type="button" onclick="location.reload()" style="margin-top:12px">🔄 다시 열기</button></div>`; return; }
   await loadState();
